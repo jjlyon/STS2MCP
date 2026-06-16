@@ -146,6 +146,17 @@ public static partial class McpMod
         return tcs.Task;
     }
 
+    internal static Task<T> RunOnMainThread<T>(Func<Task<T>> func)
+    {
+        var tcs = new TaskCompletionSource<T>();
+        _mainThreadQueue.Enqueue(async () =>
+        {
+            try { tcs.SetResult(await func()); }
+            catch (Exception ex) { tcs.SetException(ex); }
+        });
+        return tcs.Task;
+    }
+
     internal static Task RunOnMainThread(Action action)
     {
         var tcs = new TaskCompletionSource<bool>();
@@ -384,6 +395,21 @@ public static partial class McpMod
             return;
         }
 
+        if (action is "save_and_quit_run" or "save_run_for_later" or "abandon_run")
+        {
+            try
+            {
+                var resultTask = RunOnMainThread(() => ExecuteRunLifecycleAction(action));
+                var result = resultTask.GetAwaiter().GetResult();
+                SendJson(response, result);
+            }
+            catch (Exception ex)
+            {
+                SendError(response, 500, $"Run lifecycle action failed: {ex.Message}");
+            }
+            return;
+        }
+
         try
         {
             var resultTask = RunOnMainThread(() => ExecuteMultiplayerAction(action, parsed));
@@ -478,6 +504,21 @@ public static partial class McpMod
             catch (Exception ex)
             {
                 SendError(response, 500, $"Menu action failed: {ex.Message}");
+            }
+            return;
+        }
+
+        if (action is "save_and_quit_run" or "save_run_for_later" or "abandon_run")
+        {
+            try
+            {
+                var resultTask = RunOnMainThread(() => ExecuteRunLifecycleAction(action));
+                var result = resultTask.GetAwaiter().GetResult();
+                SendJson(response, result);
+            }
+            catch (Exception ex)
+            {
+                SendError(response, 500, $"Run lifecycle action failed: {ex.Message}");
             }
             return;
         }

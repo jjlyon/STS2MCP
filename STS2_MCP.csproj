@@ -1,16 +1,20 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Sts2PathDiscovery.props" Condition="Exists('..\Sts2PathDiscovery.props')" />
+
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <OutputType>Library</OutputType>
     <Nullable>enable</Nullable>
     <LangVersion>12.0</LangVersion>
     <!-- Set your STS2 install path here, or pass as: dotnet build -p:STS2GameDir="..." -->
+    <STS2GameDir Condition="'$(STS2GameDir)' == '' and '$(Sts2Path)' != ''">$(Sts2Path)</STS2GameDir>
     <STS2GameDir Condition="'$(STS2GameDir)' == ''">D:\SteamLibrary\steamapps\common\Slay the Spire 2</STS2GameDir>
     <STS2GameDataDir Condition="'$(STS2GameDataDir)' == '' and '$(OS)' == 'Windows_NT'">$(STS2GameDir)/data_sts2_windows_x86_64</STS2GameDataDir>
     <!-- macOS support: DLLs live inside the .app bundle under Resources/data_sts2_macos_arm64 -->
     <STS2GameDataDir Condition="'$(STS2GameDataDir)' == '' and $([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::OSX)))">$(STS2GameDir)/SlayTheSpire2.app/Contents/Resources/data_sts2_macos_arm64</STS2GameDataDir>
     <!-- Linux fallback (original behavior) -->
     <STS2GameDataDir Condition="'$(STS2GameDataDir)' == '' and '$(OS)' != 'Windows_NT' and !$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::OSX)))">$(STS2GameDir)/data_sts2_linuxbsd_x86_64</STS2GameDataDir>
+    <McpModsDir Condition="'$(McpModsDir)' == ''">$(STS2GameDir)/mods/STS2_MCP</McpModsDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -27,4 +31,11 @@
       <Private>false</Private>
     </Reference>
   </ItemGroup>
+
+  <Target Name="InstallMcpMod" AfterTargets="Build" Condition="'$(SkipMcpInstall)' != 'true'">
+    <Message Text="Installing STS2 MCP to $(McpModsDir)" Importance="high" />
+    <MakeDir Directories="$(McpModsDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(McpModsDir)" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)/mod_manifest.json" DestinationFolder="$(McpModsDir)" />
+  </Target>
 </Project>

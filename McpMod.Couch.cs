@@ -81,7 +81,9 @@ public static partial class McpMod
 
         try
         {
-            var resultTask = RunOnMainThread(() => ExecuteCouchAction(slot, action, parsed));
+            var resultTask = action is "save_and_quit_run" or "save_run_for_later" or "abandon_run"
+                ? RunOnMainThread(() => ExecuteRunLifecycleAction(action))
+                : RunOnMainThread(() => ExecuteCouchAction(slot, action, parsed));
             SendJson(response, resultTask.GetAwaiter().GetResult());
         }
         catch (Exception ex)
@@ -137,14 +139,34 @@ public static partial class McpMod
 
         if (player != null)
         {
-            result["player"] = BuildPlayerState(player);
+            var playerState = BuildPlayerState(player);
+            AddCouchTurnState(playerState, player);
+            result["player"] = playerState;
             result["player_slot"] = slot;
             result["player_id"] = player.NetId.ToString();
 
             if (TryBuildPendingCouchCardChoiceState(player, out var pendingCardChoiceState))
             {
-                result["state_type"] = "card_select";
-                result["card_select"] = pendingCardChoiceState;
+                var pendingScreenType = pendingCardChoiceState.TryGetValue("screen_type", out var pendingScreenTypeObj)
+                    ? pendingScreenTypeObj as string
+                    : null;
+                var stateType = pendingScreenType switch
+                {
+                    "bundle" => "bundle_select",
+                    "relic" => "relic_select",
+                    "player" => "player_select",
+                    "hand" => "hand_select",
+                    _ => "card_select"
+                };
+                result["state_type"] = stateType;
+                result[stateType switch
+                {
+                    "bundle_select" => "bundle_select",
+                    "relic_select" => "relic_select",
+                    "player_select" => "player_select",
+                    "hand_select" => "hand_select",
+                    _ => "card_select"
+                }] = pendingCardChoiceState;
             }
             else if (RunManager.Instance.IsInProgress
                 && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is EventRoom eventRoom)
@@ -301,6 +323,24 @@ public static partial class McpMod
 
         PlayerCmd.EndTurn(player, canBackOut: false);
         return new Dictionary<string, object?> { ["status"] = "ok", ["message"] = "Ended turn" };
+    }
+
+    private static void AddCouchTurnState(Dictionary<string, object?> playerState, Player player)
+    {
+        if (!CombatManager.Instance.IsInProgress)
+            return;
+
+        var isReady = RunManager.Instance.NetService.Type.IsMultiplayer()
+            && CombatManager.Instance.IsPlayerReadyToEndTurn(player);
+        var canEnd = CombatManager.Instance.IsPlayPhase
+            && !CombatManager.Instance.PlayerActionsDisabled
+            && player.Creature.IsAlive
+            && !isReady
+            && player.Creature.CombatState != null
+            && !HasPendingCouchCardChoice(player);
+
+        playerState["is_ready_to_end_turn"] = isReady;
+        playerState["can_end_turn"] = canEnd;
     }
 
     private static Dictionary<string, object?> ExecuteCouchChooseEventOption(Player player, Dictionary<string, JsonElement> data)

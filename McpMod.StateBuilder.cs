@@ -609,6 +609,7 @@ public static partial class McpMod
             ["floor"] = runState.TotalFloor,
             ["ascension"] = runState.AscensionLevel
         };
+        result["run_actions"] = BuildRunLifecycleActions();
 
         // Always include full player data (relics, potions, deck, etc.) on every screen
         var _player = LocalContext.GetMe(runState);
@@ -618,6 +619,36 @@ public static partial class McpMod
         }
 
         return result;
+    }
+
+    private static List<Dictionary<string, object?>> BuildRunLifecycleActions()
+    {
+        bool isClient = RunManager.Instance.NetService.Type == NetGameType.Client;
+        return new List<Dictionary<string, object?>>
+        {
+            new()
+            {
+                ["name"] = "save_and_quit_run",
+                ["enabled"] = true,
+                ["description"] = isClient
+                    ? "Return to main menu. Multiplayer run progress is saved by the host."
+                    : "Save this run for later and return to main menu."
+            },
+            new()
+            {
+                ["name"] = "save_run_for_later",
+                ["enabled"] = true,
+                ["alias_for"] = "save_and_quit_run"
+            },
+            new()
+            {
+                ["name"] = "abandon_run",
+                ["enabled"] = !isClient,
+                ["description"] = isClient
+                    ? "Only the multiplayer host can abandon the run."
+                    : "Abandon this run through the game's run-abandon flow."
+            }
+        };
     }
 
     private static void AddCharacterSelectMenuState(

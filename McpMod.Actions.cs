@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
@@ -32,7 +33,10 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
@@ -44,6 +48,50 @@ namespace STS2_MCP;
 
 public static partial class McpMod
 {
+    private static async Task<Dictionary<string, object?>> ExecuteRunLifecycleAction(string action)
+    {
+        if (!RunManager.Instance.IsInProgress)
+            return Error("No run in progress");
+
+        var game = NGame.Instance;
+        if (game == null)
+            return Error("NGame.Instance is not available");
+
+        var mode = RunManager.Instance.NetService.Type.ToString();
+
+        if (action == "save_and_quit_run" || action == "save_run_for_later")
+        {
+            bool canSave = RunManager.Instance.NetService.Type is NetGameType.Singleplayer or NetGameType.Host;
+            await SaveManager.Instance.SaveRun(null);
+            await game.ReturnToMainMenu();
+            return new Dictionary<string, object?>
+            {
+                ["status"] = "ok",
+                ["message"] = canSave
+                    ? "Saved run and returned to main menu"
+                    : "Returned to main menu; only the host can save multiplayer run progress",
+                ["saved"] = canSave,
+                ["mode"] = mode
+            };
+        }
+
+        if (action == "abandon_run")
+        {
+            if (RunManager.Instance.NetService.Type == NetGameType.Client)
+                return Error("Only the host can abandon a multiplayer run");
+
+            RunManager.Instance.Abandon();
+            return new Dictionary<string, object?>
+            {
+                ["status"] = "ok",
+                ["message"] = "Abandoned run",
+                ["mode"] = mode
+            };
+        }
+
+        return Error($"Unknown run lifecycle action: {action}");
+    }
+
     private static Dictionary<string, object?> ExecuteAction(string action, Dictionary<string, JsonElement> data)
     {
         if (!RunManager.Instance.IsInProgress)
