@@ -230,6 +230,20 @@ public static partial class McpMod
                 else
                     SendError(response, 405, "Method not allowed");
             }
+            else if (path == "/api/v1/couch/state")
+            {
+                if (request.HttpMethod == "GET")
+                    HandleGetCouchState(request, response);
+                else
+                    SendError(response, 405, "Method not allowed");
+            }
+            else if (path == "/api/v1/couch/action")
+            {
+                if (request.HttpMethod == "POST")
+                    HandlePostCouchAction(request, response);
+                else
+                    SendError(response, 405, "Method not allowed");
+            }
             else if (path == "/api/v1/profiles")
             {
                 if (request.HttpMethod == "GET")
