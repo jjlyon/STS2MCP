@@ -8,6 +8,7 @@ using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
@@ -45,6 +46,7 @@ public static partial class McpMod
         public required int MinSelect { get; init; }
         public required int MaxSelect { get; init; }
         public required bool SelectImmediately { get; init; }
+        public bool IsDiscard { get; init; }
         public required string Prompt { get; init; }
         public required string ScreenType { get; init; }
         public HashSet<int> SelectedIndices { get; } = new();
@@ -53,6 +55,32 @@ public static partial class McpMod
     }
 
     private static readonly ConcurrentDictionary<ulong, PendingCouchCardChoice> _pendingCouchCardChoices = new();
+
+    private static TaskCompletionSource<IReadOnlyList<int>> CreatePendingChoiceCompletion()
+    {
+        return new TaskCompletionSource<IReadOnlyList<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private static void CompletePendingChoice(PendingCouchCardChoice pending, IReadOnlyList<int> indices)
+    {
+        _pendingCouchCardChoices.TryRemove(pending.Player.NetId, out _);
+        pending.Completion.TrySetResult(indices);
+    }
+
+    private static void DiscardCouchSelectedCards(PendingCouchCardChoice pending, IReadOnlyList<int> indices)
+    {
+        foreach (int index in indices)
+        {
+            if (index < 0 || index >= pending.Cards.Count)
+                continue;
+
+            var card = pending.Cards[index];
+            var discardPile = PileType.Discard.GetPile(card.Owner);
+            card.RemoveFromCurrentPile();
+            discardPile.AddInternal(card);
+            discardPile.InvokeContentsChanged();
+        }
+    }
 
     private static bool HasPendingCouchCardChoice(Player player)
     {
@@ -185,11 +213,21 @@ public static partial class McpMod
 
             if (pending.SelectImmediately)
             {
-                pending.Completion.TrySetResult(new[] { index });
+                var message = $"Choosing card: {SafeGetText(() => pending.Cards[index].Title)}";
+                if (pending.IsDiscard)
+                {
+                    DiscardCouchSelectedCards(pending, new[] { index });
+                    CompletePendingChoice(pending, Array.Empty<int>());
+                    message = $"Discarding card: {SafeGetText(() => pending.Cards[index].Title)}";
+                }
+                else
+                {
+                    CompletePendingChoice(pending, new[] { index });
+                }
                 return new Dictionary<string, object?>
                 {
                     ["status"] = "ok",
-                    ["message"] = $"Choosing card: {SafeGetText(() => pending.Cards[index].Title)}"
+                    ["message"] = message
                 };
             }
 
@@ -238,7 +276,7 @@ public static partial class McpMod
             if (!pending.SelectedBundleIndex.HasValue)
                 return Error("Select a bundle first");
 
-            pending.Completion.TrySetResult(new[] { pending.SelectedBundleIndex.Value });
+            CompletePendingChoice(pending, new[] { pending.SelectedBundleIndex.Value });
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -253,7 +291,7 @@ public static partial class McpMod
             if (!pending.CanSkip)
                 return Error("This bundle choice cannot be cancelled");
 
-            pending.Completion.TrySetResult(Array.Empty<int>());
+            CompletePendingChoice(pending, Array.Empty<int>());
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -273,7 +311,7 @@ public static partial class McpMod
             if (index < 0 || index >= pending.Relics.Count)
                 return Error($"Relic index {index} out of range ({pending.Relics.Count} relics available)");
 
-            pending.Completion.TrySetResult(new[] { index });
+            CompletePendingChoice(pending, new[] { index });
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -288,7 +326,7 @@ public static partial class McpMod
             if (!pending.CanSkip)
                 return Error("This relic choice cannot be skipped");
 
-            pending.Completion.TrySetResult(Array.Empty<int>());
+            CompletePendingChoice(pending, Array.Empty<int>());
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -308,7 +346,7 @@ public static partial class McpMod
             if (index < 0 || index >= pending.Players.Count)
                 return Error($"Player index {index} out of range ({pending.Players.Count} players available)");
 
-            pending.Completion.TrySetResult(new[] { index });
+            CompletePendingChoice(pending, new[] { index });
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -321,7 +359,7 @@ public static partial class McpMod
             if (!pending.CanSkip)
                 return Error("This card choice cannot be skipped");
 
-            pending.Completion.TrySetResult(Array.Empty<int>());
+            CompletePendingChoice(pending, Array.Empty<int>());
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -336,7 +374,7 @@ public static partial class McpMod
             if (pending.SelectedIndices.Count < pending.MinSelect)
                 return Error($"Select at least {pending.MinSelect} card(s)");
 
-            pending.Completion.TrySetResult(pending.SelectedIndices.OrderBy(i => i).ToArray());
+            CompletePendingChoice(pending, pending.SelectedIndices.OrderBy(i => i).ToArray());
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -365,6 +403,12 @@ public static partial class McpMod
         return false;
     }
 
+    private static bool IsDiscardPrompt(CardSelectorPrefs prefs)
+    {
+        var prompt = SafeGetText(() => prefs.Prompt);
+        return prompt?.IndexOf("Discard", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
     private static bool ShouldHandleAsCouchRemoteChoice(Player player)
     {
         if (RunManager.Instance?.IsInProgress != true)
@@ -381,6 +425,18 @@ public static partial class McpMod
         // Couch bootstrap uses deterministic local pseudo-player IDs 1..4.
         // Avoid intercepting real online multiplayer choices.
         return runState.Players.Count is >= 2 and <= 4
+            && runState.Players.All(p => p.NetId >= 1 && p.NetId <= 4);
+    }
+
+    private static bool IsCouchPseudoMultiplayerRun()
+    {
+        if (RunManager.Instance?.IsInProgress != true)
+            return false;
+        if (!RunManager.Instance.NetService.Type.IsMultiplayer())
+            return false;
+
+        var runState = RunManager.Instance.DebugOnlyGetState();
+        return runState?.Players.Count is >= 2 and <= 4
             && runState.Players.All(p => p.NetId >= 1 && p.NetId <= 4);
     }
 
@@ -408,7 +464,7 @@ public static partial class McpMod
             SelectImmediately = true,
             Prompt = "Choose a card.",
             ScreenType = "choose",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -417,8 +473,6 @@ public static partial class McpMod
         {
             var indices = await pending.Completion.Task;
             int index = indices.FirstOrDefault(-1);
-            var result = PlayerChoiceResult.FromIndex(index);
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, result);
             await context.SignalPlayerChoiceEnded();
 
             if (index < 0 || index >= pending.Cards.Count)
@@ -456,7 +510,7 @@ public static partial class McpMod
             SelectImmediately = false,
             Prompt = SafeGetText(() => prefs.Prompt) ?? "Select card(s).",
             ScreenType = "grid",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -465,8 +519,6 @@ public static partial class McpMod
         {
             var indices = await pending.Completion.Task;
             var indexList = indices.ToList();
-            var result = PlayerChoiceResult.FromIndexes(indexList);
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, result);
             await context.SignalPlayerChoiceEnded();
             return indexList
                 .Where(index => index >= 0 && index < pending.Cards.Count)
@@ -510,7 +562,7 @@ public static partial class McpMod
             SelectImmediately = prefs.MaxSelect == 1 && prefs.MinSelect == 1 && !prefs.RequireManualConfirmation,
             Prompt = SafeGetText(() => prefs.Prompt) ?? "Select card(s).",
             ScreenType = "deck",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -522,7 +574,6 @@ public static partial class McpMod
                 .Where(index => index >= 0 && index < pending.Cards.Count)
                 .Select(index => pending.Cards[index])
                 .ToArray();
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, PlayerChoiceResult.FromMutableDeckCards(result));
             return result;
         }
         finally
@@ -552,9 +603,10 @@ public static partial class McpMod
             MinSelect = Math.Max(0, prefs.MinSelect),
             MaxSelect = Math.Max(1, prefs.MaxSelect),
             SelectImmediately = prefs.MaxSelect == 1 && prefs.MinSelect == 1 && !prefs.RequireManualConfirmation,
+            IsDiscard = IsDiscardPrompt(prefs),
             Prompt = SafeGetText(() => prefs.Prompt) ?? "Select card(s).",
             ScreenType = "hand",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -566,8 +618,12 @@ public static partial class McpMod
                 .Where(index => index >= 0 && index < pending.Cards.Count)
                 .Select(index => pending.Cards[index])
                 .ToArray();
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, PlayerChoiceResult.FromMutableCombatCards(result));
             await context.SignalPlayerChoiceEnded();
+            if (pending.IsDiscard)
+            {
+                await CardCmd.Discard(context, result);
+                return Array.Empty<CardModel>();
+            }
             return result;
         }
         finally
@@ -596,7 +652,7 @@ public static partial class McpMod
             SelectImmediately = false,
             Prompt = "Choose a bundle.",
             ScreenType = "bundle",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -604,7 +660,6 @@ public static partial class McpMod
         try
         {
             int index = (await pending.Completion.Task).FirstOrDefault(-1);
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, PlayerChoiceResult.FromIndex(index));
             return index >= 0 && index < bundles.Count ? bundles[index] : Array.Empty<CardModel>();
         }
         finally
@@ -631,7 +686,7 @@ public static partial class McpMod
             SelectImmediately = true,
             Prompt = "Choose a relic.",
             ScreenType = "relic",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[player.NetId] = pending;
@@ -639,7 +694,6 @@ public static partial class McpMod
         try
         {
             int index = (await pending.Completion.Task).FirstOrDefault(-1);
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(player, choiceId, PlayerChoiceResult.FromIndex(index));
             return index >= 0 && index < relics.Count ? relics[index] : null;
         }
         finally
@@ -667,7 +721,7 @@ public static partial class McpMod
             SelectImmediately = true,
             Prompt = "Choose a player.",
             ScreenType = "player",
-            Completion = new TaskCompletionSource<IReadOnlyList<int>>()
+            Completion = CreatePendingChoiceCompletion()
         };
 
         _pendingCouchCardChoices[owner.NetId] = pending;
@@ -676,7 +730,6 @@ public static partial class McpMod
         {
             int index = (await pending.Completion.Task).FirstOrDefault(-1);
             Player? target = index >= 0 && index < players.Count ? players[index] : null;
-            RunManager.Instance.PlayerChoiceSynchronizer.SyncLocalChoice(owner, choiceId, PlayerChoiceResult.FromPlayerId(target?.NetId));
             return target;
         }
         finally
@@ -884,6 +937,28 @@ public static partial class McpMod
 
             __result = Run();
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ReadyToBeginEnemyTurnAction), "ExecuteAction")]
+    private static class CouchReadyToBeginEnemyTurnPatch
+    {
+        private static void Postfix()
+        {
+            if (!IsCouchPseudoMultiplayerRun())
+                return;
+
+            var runState = RunManager.Instance.DebugOnlyGetState();
+            if (runState == null)
+                return;
+
+            foreach (var player in runState.Players)
+            {
+                if (LocalContext.IsMe(player))
+                    continue;
+
+                CombatManager.Instance.SetReadyToBeginEnemyTurn(player);
+            }
         }
     }
 }

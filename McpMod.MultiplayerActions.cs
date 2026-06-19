@@ -73,10 +73,6 @@ public static partial class McpMod
     {
         if (!CombatManager.Instance.IsInProgress)
             return Error("Not in combat");
-        if (!CombatManager.Instance.IsPlayPhase)
-            return Error("Not in play phase - cannot act during enemy turn");
-        if (CombatManager.Instance.PlayerActionsDisabled)
-            return Error("Player actions are currently disabled");
         if (!player.Creature.IsAlive)
             return Error("Player creature is dead - cannot end turn");
         if (CombatManager.Instance.IsPlayerReadyToEndTurn(player))
@@ -87,13 +83,7 @@ public static partial class McpMod
         if (hand != null && (hand.InCardPlay || hand.CurrentMode != NPlayerHand.Mode.Play))
             return Error("Cannot end turn while a card is being played or hand is in selection mode");
 
-        var combatState = player.Creature.CombatState;
-        if (combatState == null)
-            return Error("No combat state");
-
-        int roundNumber = combatState.RoundNumber;
-        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
-            new EndPlayerTurnAction(player, roundNumber));
+        CombatManager.Instance.SetReadyToEndTurn(player, canBackOut: true);
 
         return new Dictionary<string, object?>
         {
@@ -106,22 +96,12 @@ public static partial class McpMod
     {
         if (!CombatManager.Instance.IsInProgress)
             return Error("Not in combat");
-        if (!CombatManager.Instance.IsPlayPhase)
-            return Error("Not in play phase - cannot act during enemy turn");
-        if (CombatManager.Instance.PlayerActionsDisabled)
-            return Error("Player actions are currently disabled");
         if (!player.Creature.IsAlive)
             return Error("Player creature is dead");
         if (!CombatManager.Instance.IsPlayerReadyToEndTurn(player))
             return Error("Not ready to end turn - nothing to undo");
 
-        var combatState = player.Creature.CombatState;
-        if (combatState == null)
-            return Error("No combat state");
-
-        int roundNumber = combatState.RoundNumber;
-        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
-            new UndoEndPlayerTurnAction(player, roundNumber));
+        CombatManager.Instance.UndoReadyToEndTurn(player);
 
         return new Dictionary<string, object?>
         {

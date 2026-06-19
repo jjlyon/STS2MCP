@@ -143,7 +143,7 @@ public static partial class McpMod
     {
         if (!CombatManager.Instance.IsInProgress)
             return Error("Not in combat");
-        if (!CombatManager.Instance.IsPlayPhase)
+        if (!IsCombatPlayPhase())
             return Error("Not in play phase - cannot act during enemy turn");
         if (CombatManager.Instance.PlayerActionsDisabled)
             return Error("Player actions are currently disabled");
@@ -198,7 +198,7 @@ public static partial class McpMod
     {
         if (!CombatManager.Instance.IsInProgress)
             return Error("Not in combat");
-        if (!CombatManager.Instance.IsPlayPhase)
+        if (!IsCombatPlayPhase())
             return Error("Not in play phase - cannot act during enemy turn");
         if (CombatManager.Instance.PlayerActionsDisabled)
             return Error("Player actions are currently disabled (turn may already be ending)");
@@ -241,7 +241,7 @@ public static partial class McpMod
         {
             if (!inCombat)
                 return Error($"Potion '{SafeGetText(() => potion.Title)}' can only be used in combat");
-            if (!CombatManager.Instance.IsPlayPhase)
+            if (!IsCombatPlayPhase())
                 return Error("Cannot use potions outside of play phase");
         }
         else if (potion.Usage == PotionUsage.Automatic)
@@ -410,7 +410,7 @@ public static partial class McpMod
             var merchUI = NMerchantRoom.Instance;
             if (merchUI?.Inventory != null && !merchUI.Inventory.IsOpen)
                 merchUI.OpenInventory();
-            inventory = merchantRoom.Inventory;
+            inventory = GetMerchantInventory(merchantRoom);
         }
         else if (player.RunState.CurrentRoom is EventRoom eventRoom
                  && eventRoom.CanonicalEvent is FakeMerchant
@@ -1098,17 +1098,25 @@ public static partial class McpMod
             .FirstOrDefault(IsControlVisibleOrActionable);
     }
 
-    private static Creature? ResolveTarget(CombatState combatState, string entityId)
+    private static Creature? ResolveTarget(object combatState, string entityId)
     {
         // Try to match by entity_id pattern: "model_entry_N"
         // First try matching by combat_id if it's a pure number
         if (uint.TryParse(entityId, out uint combatId))
-            return combatState.GetCreature(combatId);
+        {
+            var getCreature = combatState.GetType().GetMethod("GetCreature", new[] { typeof(uint) });
+            if (getCreature?.Invoke(combatState, new object[] { combatId }) is Creature creature)
+                return creature;
+        }
+
+        var enemiesProperty = combatState.GetType().GetProperty("Enemies");
+        if (enemiesProperty?.GetValue(combatState) is not IEnumerable<Creature> enemies)
+            return null;
 
         // Match by entity_id pattern (e.g., "jaw_worm_0")
         // We rebuild the entity IDs the same way as BuildEnemyState
         var entityCounts = new Dictionary<string, int>();
-        foreach (var creature in combatState.Enemies)
+        foreach (var creature in enemies)
         {
             if (!creature.IsAlive) continue;
             string baseId = creature.Monster?.Id.Entry ?? "unknown";

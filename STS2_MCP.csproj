@@ -15,6 +15,7 @@
     <!-- Linux fallback (original behavior) -->
     <STS2GameDataDir Condition="'$(STS2GameDataDir)' == '' and '$(OS)' != 'Windows_NT' and !$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::OSX)))">$(STS2GameDir)/data_sts2_linuxbsd_x86_64</STS2GameDataDir>
     <McpModsDir Condition="'$(McpModsDir)' == ''">$(STS2GameDir)/mods/STS2_MCP</McpModsDir>
+    <McpLooseModsDir Condition="'$(McpLooseModsDir)' == ''">$(STS2GameDir)/mods</McpLooseModsDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -37,5 +38,7 @@
     <MakeDir Directories="$(McpModsDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(McpModsDir)" />
     <Copy SourceFiles="$(MSBuildProjectDirectory)/mod_manifest.json" DestinationFolder="$(McpModsDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(McpLooseModsDir)" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)/mod_manifest.json" DestinationFiles="$(McpLooseModsDir)/STS2_MCP.json" />
   </Target>
 </Project>

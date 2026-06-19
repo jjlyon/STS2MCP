@@ -312,7 +312,7 @@ public static partial class McpMod
     {
         if (!CombatManager.Instance.IsInProgress)
             return Error("Not in combat");
-        if (!CombatManager.Instance.IsPlayPhase)
+        if (!IsCombatPlayPhase())
             return Error("Not in play phase - cannot end turn");
         if (!player.Creature.IsAlive)
             return Error("Player creature is dead - cannot end turn");
@@ -332,9 +332,7 @@ public static partial class McpMod
 
         var isReady = RunManager.Instance.NetService.Type.IsMultiplayer()
             && CombatManager.Instance.IsPlayerReadyToEndTurn(player);
-        var canEnd = CombatManager.Instance.IsPlayPhase
-            && !CombatManager.Instance.PlayerActionsDisabled
-            && player.Creature.IsAlive
+        var canEnd = player.Creature.IsAlive
             && !isReady
             && player.Creature.CombatState != null
             && !HasPendingCouchCardChoice(player);
