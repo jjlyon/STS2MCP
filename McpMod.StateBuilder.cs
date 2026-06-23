@@ -48,6 +48,7 @@ using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
 using MegaCrit.Sts2.Core.Nodes.Screens.Timeline;
 using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
@@ -1560,13 +1561,37 @@ public static partial class McpMod
 
     private static Dictionary<string, object?> BuildShopState(MerchantRoom merchantRoom, RunState runState)
     {
+        return BuildShopStateFromInventory(
+            GetMerchantInventory(merchantRoom),
+            NMerchantRoom.Instance?.ProceedButton?.IsEnabled ?? false);
+    }
+
+    private static string? SafeGetEventText(EventModel eventModel, LocString? text)
+    {
+        if (text == null)
+            return null;
+
+        try
+        {
+            eventModel.DynamicVars.AddTo(text);
+            return StripRichTextTags(text.GetFormattedText());
+        }
+        catch
+        {
+            return SafeGetText(() => text);
+        }
+    }
+
+    private static Dictionary<string, object?> BuildShopStateFromInventory(
+        MerchantInventory? inventory,
+        bool canProceed)
+    {
         var state = new Dictionary<string, object?>();
 
-        var inventory = GetMerchantInventory(merchantRoom);
         if (inventory == null)
         {
             state["items"] = new List<Dictionary<string, object?>>();
-            state["can_proceed"] = NMerchantRoom.Instance?.ProceedButton?.IsEnabled ?? false;
+            state["can_proceed"] = canProceed;
             state["error"] =
                 "Shop inventory is not ready yet (null). Often happens right after entering the merchant from the map; retry in a moment.";
             return state;
@@ -1661,9 +1686,7 @@ public static partial class McpMod
         }
 
         state["items"] = items;
-
-        var proceedButton = NMerchantRoom.Instance?.ProceedButton;
-        state["can_proceed"] = proceedButton?.IsEnabled ?? false;
+        state["can_proceed"] = canProceed;
 
         return state;
     }

@@ -3,13 +3,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Reflection;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.GameActions;
@@ -139,6 +139,7 @@ public static partial class McpMod
 
         if (player != null)
         {
+            EnsureCouchLifecycleReady();
             var playerState = BuildPlayerState(player);
             AddCouchTurnState(playerState, player);
             result["player"] = playerState;
@@ -167,6 +168,13 @@ public static partial class McpMod
                     "hand_select" => "hand_select",
                     _ => "card_select"
                 }] = pendingCardChoiceState;
+                result.Remove("event");
+            }
+            else if (TryBuildPendingCouchRewardState(player, result, out var pendingRewardState))
+            {
+                result["state_type"] = "rewards";
+                result["rewards"] = pendingRewardState;
+                result.Remove("event");
             }
             else if (RunManager.Instance.IsInProgress
                 && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is EventRoom eventRoom)
@@ -178,6 +186,41 @@ public static partial class McpMod
                 {
                     result["state_type"] = "event";
                     result["event"] = BuildCouchEventState(eventRoom, player);
+                }
+            }
+
+            if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is RestSiteRoom
+                && result.TryGetValue("state_type", out var restStateTypeObj)
+                && restStateTypeObj as string == "rest_site")
+            {
+                result["rest_site"] = BuildCouchRestSiteState(player);
+            }
+            else if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is TreasureRoom
+                     && result.TryGetValue("state_type", out var treasureStateTypeObj)
+                     && treasureStateTypeObj as string == "treasure"
+                     && result.TryGetValue("treasure", out var treasureObj)
+                     && treasureObj is Dictionary<string, object?> treasureState)
+            {
+                AddCouchTreasureSlotState(treasureState, player);
+            }
+            else if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is MerchantRoom merchantRoom
+                     && result.TryGetValue("state_type", out var shopStateTypeObj)
+                     && shopStateTypeObj as string == "shop")
+            {
+                if (HasCouchShopClosed(player))
+                {
+                    result["state_type"] = "shop_waiting";
+                    result["message"] = "Waiting for the other local players to leave the shop.";
+                    result.Remove("shop");
+                }
+                else
+                {
+                    var inventory = slot == 0
+                        ? GetMerchantInventory(merchantRoom)
+                        : GetCouchMerchantInventory(player);
+                    result["shop"] = BuildShopStateFromInventory(
+                        inventory,
+                        NMerchantRoom.Instance?.ProceedButton?.IsEnabled ?? false);
                 }
             }
         }
@@ -197,77 +240,53 @@ public static partial class McpMod
         return result;
     }
 
+    private static Dictionary<string, object?> BuildCouchRestSiteState(Player player)
+    {
+        var state = new Dictionary<string, object?>();
+        var options = new List<Dictionary<string, object?>>();
+        var restSync = RunManager.Instance.RestSiteSynchronizer;
+        var playerOptions = restSync.GetOptionsForPlayer(player);
+
+        for (int index = 0; index < playerOptions.Count; index++)
+        {
+            var option = playerOptions[index];
+            options.Add(new Dictionary<string, object?>
+            {
+                ["index"] = index,
+                ["id"] = option.OptionId,
+                ["name"] = SafeGetText(() => option.Title),
+                ["description"] = SafeGetText(() => option.Description),
+                ["is_enabled"] = option.IsEnabled
+            });
+        }
+
+        state["options"] = options;
+        state["chosen_option"] = restSync.GetChosenOptionIndex(player.NetId);
+        state["hovered_option"] = restSync.GetHoveredOptionIndex(player.NetId);
+        state["can_proceed"] = NRestSiteRoom.Instance?.ProceedButton?.IsEnabled ?? false;
+        return state;
+    }
+
+    private static void AddCouchTreasureSlotState(Dictionary<string, object?> state, Player player)
+    {
+        try
+        {
+            var vote = RunManager.Instance.TreasureRoomRelicSynchronizer.GetPlayerVote(player);
+            state["slot_vote_received"] = vote.voteReceived;
+            state["slot_vote_relic_index"] = vote.index;
+        }
+        catch
+        {
+            state["slot_vote_received"] = false;
+            state["slot_vote_relic_index"] = null;
+        }
+    }
+
     private static Dictionary<string, object?> ExecuteCouchAction(
         int slot,
         string action,
         Dictionary<string, JsonElement> data)
-    {
-        if (action == "menu_select")
-        {
-            var option = data.TryGetValue("option", out var optElem) ? optElem.GetString() ?? "" : "";
-            var seed = data.TryGetValue("seed", out var seedElem) ? seedElem.GetString() : null;
-            return ExecuteMenuSelect(option, seed);
-        }
-
-        if (!RunManager.Instance.IsInProgress)
-            return Error("No run in progress");
-
-        var runState = RunManager.Instance.DebugOnlyGetState();
-        if (runState == null)
-            return Error("Run state unavailable");
-
-        var player = GetPlayerBySlot(runState, slot);
-        if (player == null)
-            return Error($"No player exists at couch slot {slot}");
-
-        var tree = Engine.GetMainLoop() as SceneTree;
-        if (tree?.Root != null && IsAnyFtueVisible(tree.Root))
-            return Error("Blocking popup active. Use menu_select with one of the advertised popup options before gameplay actions.");
-
-        if (RunManager.Instance.NetService.Type.IsMultiplayer())
-            RunManager.Instance.ActionExecutor.Unpause();
-
-        var pendingChoiceResult = TryExecutePendingCouchCardChoice(player, action, data);
-        if (pendingChoiceResult != null)
-            return pendingChoiceResult;
-
-        return action switch
-        {
-            "play_card" => ExecutePlayCard(player, data),
-            "use_potion" => ExecuteUsePotion(player, data),
-            "discard_potion" => ExecuteDiscardPotion(player, data),
-            "choose_map_node" => ExecuteCouchChooseMapNode(player, data),
-            "choose_event_option" => ExecuteCouchChooseEventOption(player, data),
-            "advance_dialogue" => ExecuteAdvanceDialogue(),
-            "choose_rest_option" => ExecuteChooseRestOption(data),
-            "shop_purchase" => ExecuteShopPurchase(player, data),
-            "claim_reward" => ExecuteClaimReward(data),
-            "select_card_reward" => ExecuteSelectCardReward(data),
-            "skip_card_reward" => ExecuteSkipCardReward(),
-            "proceed" => ExecuteCouchProceed(player),
-            "select_card" => ExecuteSelectCard(data),
-            "confirm_selection" => ExecuteConfirmSelection(),
-            "cancel_selection" => ExecuteCancelSelection(),
-            "select_bundle" => ExecuteSelectBundle(data),
-            "confirm_bundle_selection" => ExecuteConfirmBundleSelection(),
-            "cancel_bundle_selection" => ExecuteCancelBundleSelection(),
-            "combat_select_card" => ExecuteCombatSelectCard(data),
-            "combat_confirm_selection" => ExecuteCombatConfirmSelection(),
-            "select_relic" => ExecuteSelectRelic(data),
-            "skip_relic_selection" => ExecuteSkipRelicSelection(),
-            "claim_treasure_relic" => ExecuteClaimTreasureRelic(data),
-            "crystal_sphere_set_tool" => ExecuteCrystalSphereSetTool(data),
-            "crystal_sphere_click_cell" => ExecuteCrystalSphereClickCell(data),
-            "crystal_sphere_proceed" => ExecuteCrystalSphereProceed(),
-            "end_turn" => RunManager.Instance.NetService.Type.IsMultiplayer()
-                ? ExecuteMultiplayerEndTurn(player)
-                : ExecuteSinglePlayerEndTurnFor(player),
-            "undo_end_turn" => RunManager.Instance.NetService.Type.IsMultiplayer()
-                ? ExecuteUndoEndTurn(player)
-                : Error("Undo end turn is only available in multiplayer runs"),
-            _ => Error($"Unknown couch action: {action}")
-        };
-    }
+        => ExecuteCouchActionThroughAdapters(slot, action, data);
 
     private static bool IsOverlayStateType(string? stateType)
     {
@@ -310,10 +329,8 @@ public static partial class McpMod
 
     private static Dictionary<string, object?> ExecuteSinglePlayerEndTurnFor(Player player)
     {
-        if (!CombatManager.Instance.IsInProgress)
-            return Error("Not in combat");
-        if (!IsCombatPlayPhase())
-            return Error("Not in play phase - cannot end turn");
+        if (!RequireCombatPlayPhase(out var phaseError))
+            return phaseError;
         if (!player.Creature.IsAlive)
             return Error("Player creature is dead - cannot end turn");
 
@@ -347,8 +364,8 @@ public static partial class McpMod
             return Error("Missing 'index' (event option index)");
 
         int index = indexElem.GetInt32();
-        if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is not EventRoom eventRoom)
-            return Error("Event room is not open");
+        if (!RequireRoom<EventRoom>(out var eventRoom, out var roomError))
+            return roomError;
 
         EnsureCouchEventReady(eventRoom);
         var eventSync = RunManager.Instance.EventSynchronizer;
@@ -359,18 +376,16 @@ public static partial class McpMod
         var option = eventForPlayer.CurrentOptions[index];
         if (option.IsLocked)
             return Error($"Event option {index} is locked");
+        if (option.WasChosen && !option.IsProceed)
+            return Error("Event option already chosen; use proceed");
+        if (!option.IsProceed && HasCouchNonProceedEventChoice(player, eventForPlayer))
+            return Error("This event reward has already been chosen for this slot; use proceed");
 
         if (eventSync.IsShared)
         {
-            var pageField = eventSync.GetType().GetField("_pageIndex", BindingFlags.Instance | BindingFlags.NonPublic);
-            uint pageIndex = pageField?.GetValue(eventSync) is uint page ? page : 0;
-            var voteMethod = eventSync.GetType().GetMethod(
-                "PlayerVotedForSharedOptionIndex",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            if (voteMethod == null)
-                return Error("Event synchronizer vote method was not found");
+            if (!TryInvokeCouchSharedEventVote(player, index, out var error))
+                return Error(error);
 
-            voteMethod.Invoke(eventSync, new object[] { player, (uint)index, pageIndex });
             return new Dictionary<string, object?>
             {
                 ["status"] = "ok",
@@ -378,13 +393,20 @@ public static partial class McpMod
             };
         }
 
-        var chooseMethod = eventSync.GetType().GetMethod(
-            "ChooseOptionForEvent",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        if (chooseMethod == null)
-            return Error("Event synchronizer choose method was not found");
+        if (!option.IsProceed)
+            MarkCouchNonProceedEventChoice(player, eventForPlayer);
 
-        chooseMethod.Invoke(eventSync, new object[] { player, index });
+        try
+        {
+            if (!TryInvokeCouchChooseEventOption(player, index, out var error))
+                return Error(error);
+        }
+        catch
+        {
+            if (!option.IsProceed)
+                _couchEventNonProceedChoices.TryRemove(CouchEventChoiceKey(player, eventForPlayer), out _);
+            throw;
+        }
         return new Dictionary<string, object?>
         {
             ["status"] = "ok",
@@ -398,15 +420,17 @@ public static partial class McpMod
         var eventModel = RunManager.Instance.EventSynchronizer.GetEventForPlayer(player);
         bool isAncient = eventModel is AncientEventModel;
         var options = new List<Dictionary<string, object?>>();
+        bool hasChosenNonProceedOption = HasCouchNonProceedEventChoice(player, eventModel);
 
         for (int i = 0; i < eventModel.CurrentOptions.Count; i++)
         {
             var option = eventModel.CurrentOptions[i];
+            hasChosenNonProceedOption |= option.WasChosen && !option.IsProceed;
             var optionData = new Dictionary<string, object?>
             {
                 ["index"] = i,
-                ["title"] = SafeGetText(() => option.Title),
-                ["description"] = SafeGetText(() => option.Description),
+                ["title"] = SafeGetEventText(eventModel, option.Title),
+                ["description"] = SafeGetEventText(eventModel, option.Description),
                 ["is_locked"] = option.IsLocked,
                 ["is_proceed"] = option.IsProceed,
                 ["was_chosen"] = option.WasChosen
@@ -422,8 +446,15 @@ public static partial class McpMod
             options.Add(optionData);
         }
 
-        bool canProceed = options.Count == 0 && eventModel.IsFinished;
-        bool inDialogue = options.Count == 0 && !eventModel.IsFinished;
+        if (isAncient && hasChosenNonProceedOption && !eventModel.IsFinished)
+        {
+            options.Clear();
+            options.Add(BuildSyntheticProceedEventOption());
+        }
+
+        bool canProceed = (options.Count == 0 && eventModel.IsFinished)
+            || (isAncient && hasChosenNonProceedOption);
+        bool inDialogue = options.Count == 0 && !eventModel.IsFinished && !canProceed;
         var uiRoom = NEventRoom.Instance;
         if (isAncient && uiRoom != null)
         {
@@ -443,7 +474,7 @@ public static partial class McpMod
             ["in_dialogue"] = inDialogue,
             ["can_proceed"] = canProceed,
             ["waiting_for_all_players"] = canProceed && !AreAllCouchEventsFinished(),
-            ["body"] = SafeGetText(() => eventModel.Description),
+            ["body"] = SafeGetEventText(eventModel, eventModel.Description),
             ["options"] = options
         };
 
@@ -459,14 +490,40 @@ public static partial class McpMod
         return state;
     }
 
+    private static Dictionary<string, object?> BuildSyntheticProceedEventOption()
+    {
+        return new Dictionary<string, object?>
+        {
+            ["index"] = 0,
+            ["title"] = "Proceed",
+            ["description"] = "",
+            ["is_locked"] = false,
+            ["is_proceed"] = true,
+            ["was_chosen"] = false,
+            ["keywords"] = Array.Empty<Dictionary<string, object?>>()
+        };
+    }
+
     private static Dictionary<string, object?> ExecuteCouchProceed(Player player)
     {
+        if (NOverlayStack.Instance?.Peek() is NRewardsScreen
+            && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is { RoomType: RoomType.Boss })
+        {
+            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new VoteToMoveToNextActAction(player));
+            RunManager.Instance.ActionExecutor.Unpause();
+            return new Dictionary<string, object?>
+            {
+                ["status"] = "ok",
+                ["message"] = $"Marked {SafeGetText(() => player.Character.Title)} ready for the next act"
+            };
+        }
+
         if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is EventRoom eventRoom)
         {
             EnsureCouchEventReady(eventRoom);
             var eventSync = RunManager.Instance.EventSynchronizer;
             var eventForPlayer = eventSync.GetEventForPlayer(player);
-            if (eventForPlayer.CurrentOptions.Count == 0 && eventForPlayer.IsFinished)
+            if (IsCouchEventCompleteForProceed(eventForPlayer))
             {
                 if (!AreAllCouchEventsFinished())
                 {
@@ -486,7 +543,45 @@ public static partial class McpMod
             }
         }
 
+        if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is MerchantRoom)
+        {
+            MarkCouchShopClosed(player);
+            if (!AreAllCouchShopsClosed())
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["status"] = "ok",
+                    ["message"] = "Waiting for the other local players to leave the shop"
+                };
+            }
+        }
+
         return ExecuteProceed();
+    }
+
+    private static bool AreAllCouchShopsClosed()
+    {
+        var runState = RunManager.Instance.DebugOnlyGetState();
+        if (runState == null)
+            return false;
+
+        foreach (var runPlayer in runState.Players)
+        {
+            if (!HasCouchShopClosed(runPlayer))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsCouchEventCompleteForProceed(EventModel eventModel)
+    {
+        if (eventModel.CurrentOptions.Count == 0 && eventModel.IsFinished)
+            return true;
+
+        return eventModel is AncientEventModel
+            && ((eventModel.Owner != null && HasCouchNonProceedEventChoice(eventModel.Owner, eventModel))
+                || eventModel.CurrentOptions.Any(option => option.WasChosen && !option.IsProceed));
     }
 
     private static bool AreAllCouchEventsFinished()
@@ -499,7 +594,7 @@ public static partial class McpMod
         foreach (var runPlayer in runState.Players)
         {
             var eventForPlayer = eventSync.GetEventForPlayer(runPlayer);
-            if (!eventForPlayer.IsFinished)
+            if (!IsCouchEventCompleteForProceed(eventForPlayer))
                 return false;
         }
 
@@ -515,10 +610,10 @@ public static partial class McpMod
         if (!IsMapScreenOpenOrVisible())
         {
             await RunManager.Instance.EnterRoom(new MapRoom());
-            NMapScreen.Instance?.Open();
+                NMapScreen.Instance?.Open();
         }
 
-        NotifyMapLocationChanged();
+        CouchNotifyMapLocationChanged();
     }
 
     private static void EnsureCouchEventReady(EventRoom eventRoom)
@@ -532,6 +627,116 @@ public static partial class McpMod
             return;
 
         eventSync.BeginEvent(eventRoom.CanonicalEvent);
+    }
+
+    private static Dictionary<string, object?> ExecuteCouchShopPurchase(
+        Player player,
+        Dictionary<string, JsonElement> data)
+    {
+        if (player.RunState.CurrentRoom is not MerchantRoom)
+        {
+            using (UseCouchLocalContext(player))
+                return ExecuteShopPurchase(player, data);
+        }
+
+        if (ReferenceEquals(player, player.RunState.Players[0]))
+            return ExecuteShopPurchase(player, data);
+
+        if (!data.TryGetValue("index", out var indexElem))
+            return Error("Missing 'index' (shop item index)");
+
+        int index = indexElem.GetInt32();
+        var inventory = GetCouchMerchantInventory(player);
+        var allEntries = inventory.AllEntries.ToList();
+        if (index < 0 || index >= allEntries.Count)
+            return Error($"Shop item index {index} out of range ({allEntries.Count} items)");
+
+        var entry = allEntries[index];
+        if (!entry.IsStocked)
+            return Error("Item is sold out");
+        if (!entry.EnoughGold)
+            return Error($"Not enough gold (need {entry.Cost}, have {player.Gold})");
+
+        TaskHelper.RunSafely(PurchaseCouchShopEntry(player, inventory, entry));
+        return new Dictionary<string, object?>
+        {
+            ["status"] = "ok",
+            ["message"] = $"Purchasing item for {entry.Cost} gold"
+        };
+    }
+
+    private static async Task PurchaseCouchShopEntry(
+        Player player,
+        MerchantInventory inventory,
+        MerchantEntry entry)
+    {
+        using (UseCouchLocalContext(player))
+        {
+            await entry.OnTryPurchaseWrapper(inventory);
+        }
+    }
+
+    private static Dictionary<string, object?> ExecuteCouchChooseRestOption(
+        Player player,
+        Dictionary<string, JsonElement> data)
+    {
+        if (!data.TryGetValue("index", out var indexElem))
+            return Error("Missing 'index' (rest site option index)");
+
+        int index = indexElem.GetInt32();
+        if (!RequireRoom<RestSiteRoom>(out _, out var roomError))
+            return roomError;
+
+        var restSync = RunManager.Instance.RestSiteSynchronizer;
+        var options = restSync.GetOptionsForPlayer(player);
+        if (options.Count == 0)
+            return Error("No rest site options available");
+        if (index < 0 || index >= options.Count)
+            return Error($"Rest option index {index} out of range ({options.Count} options)");
+
+        var option = options[index];
+        if (!option.IsEnabled)
+            return Error($"Rest option {index} ({option.OptionId}) is disabled");
+
+        TaskHelper.RunSafely(ChooseCouchRestOption(player, index));
+        return new Dictionary<string, object?>
+        {
+            ["status"] = "ok",
+            ["message"] = $"Selecting rest site option for {SafeGetText(() => player.Character.Title)}: {SafeGetText(() => option.Title) ?? option.OptionId}"
+        };
+    }
+
+    private static async Task ChooseCouchRestOption(Player player, int index)
+    {
+        await CouchChooseRestOptionViaSynchronizer(player, index);
+    }
+
+    private static Dictionary<string, object?> ExecuteCouchClaimTreasureRelic(
+        Player player,
+        Dictionary<string, JsonElement> data)
+    {
+        if (!RequireRoom<TreasureRoom>(out _, out var roomError))
+            return roomError;
+
+        if (!data.TryGetValue("index", out var indexElem))
+            return Error("Missing 'index' (relic index)");
+
+        int index = indexElem.GetInt32();
+        var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+        var relics = treasureSync.CurrentRelics;
+        if (relics == null)
+            return Error("Treasure relic voting is not active; chest may not be opened yet");
+        if (index < 0 || index >= relics.Count)
+            return Error($"Relic index {index} out of range ({relics.Count} relics available)");
+
+        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new PickRelicAction(player, index));
+        RunManager.Instance.ActionExecutor.Unpause();
+
+        return new Dictionary<string, object?>
+        {
+            ["status"] = "ok",
+            ["message"] = $"Submitted treasure relic vote for {SafeGetText(() => player.Character.Title)}: {SafeGetText(() => relics[index].Title)}"
+        };
     }
 
     private static Dictionary<string, object?> ExecuteCouchChooseMapNode(Player player, Dictionary<string, JsonElement> data)
@@ -566,27 +771,22 @@ public static partial class McpMod
             mapGenerationCount = RunManager.Instance.MapSelectionSynchronizer.MapGenerationCount
         };
 
-        if (IsFinalCouchMapVote(runState, player))
-        {
-            TaskHelper.RunSafely(EnterCouchMapCoordDirect(target.coord));
-            return new Dictionary<string, object?>
-            {
-                ["status"] = "ok",
-                ["message"] = $"Final couch map vote received; entering {target.PointType} at ({target.coord.col},{target.coord.row})"
-            };
-        }
+        bool completesMapVote = CompletesCouchMapVote(runState, player);
 
         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
             new VoteForMapCoordAction(player, source, vote));
+        RunManager.Instance.ActionExecutor.Unpause();
 
         return new Dictionary<string, object?>
         {
             ["status"] = "ok",
-            ["message"] = $"Submitted map vote for {SafeGetText(() => player.Character.Title)}: {target.PointType} at ({target.coord.col},{target.coord.row})"
+            ["message"] = completesMapVote
+                ? $"Final couch map vote received; travel queued to {target.PointType} at ({target.coord.col},{target.coord.row})"
+                : $"Submitted map vote for {SafeGetText(() => player.Character.Title)}: {target.PointType} at ({target.coord.col},{target.coord.row})"
         };
     }
 
-    private static bool IsFinalCouchMapVote(RunState runState, Player votingPlayer)
+    private static bool CompletesCouchMapVote(RunState runState, Player votingPlayer)
     {
         if (runState.Players.Count <= 1)
             return true;
@@ -602,90 +802,6 @@ public static partial class McpMod
         }
 
         return true;
-    }
-
-    private static async Task EnterCouchMapCoordDirect(MapCoord coord)
-    {
-        var runManager = RunManager.Instance;
-        var runState = runManager.DebugOnlyGetState();
-        if (runState == null)
-            return;
-
-        if (!runState.AddVisitedMapCoord(coord))
-            return;
-
-        if (runState.Map == null)
-            return;
-
-        var point = runState.Map.GetPoint(coord);
-        if (point == null)
-            return;
-
-        runState.ActFloor = coord.row + 1;
-
-        var roomType = CouchRoomTypeFor(point.PointType);
-        var room = CreateCouchRoom(roomType, point.PointType);
-        runState.AppendToMapPointHistory(point.PointType, room.RoomType, room.ModelId);
-
-        NMapScreen.Instance?.Close(animateOut: false);
-        if (room is CombatRoom && runManager.CombatReplayWriter.IsEnabled)
-            runManager.CombatReplayWriter.RecordInitialState(runManager.ToSave(null));
-
-        await EnterRoomInternalDirect(room);
-        if (room is CombatRoom)
-            runManager.ActionExecutor.Unpause();
-        NotifyMapLocationChanged();
-    }
-
-    private static RoomType CouchRoomTypeFor(MapPointType pointType)
-    {
-        return pointType switch
-        {
-            MapPointType.Unknown => RoomType.Event,
-            MapPointType.Shop => RoomType.Shop,
-            MapPointType.Treasure => RoomType.Treasure,
-            MapPointType.RestSite => RoomType.RestSite,
-            MapPointType.Monster => RoomType.Monster,
-            MapPointType.Elite => RoomType.Elite,
-            MapPointType.Boss => RoomType.Boss,
-            MapPointType.Ancient => RoomType.Event,
-            _ => RoomType.Event
-        };
-    }
-
-    private static AbstractRoom CreateCouchRoom(RoomType roomType, MapPointType pointType)
-    {
-        var method = typeof(RunManager).GetMethod(
-            "CreateRoom",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        if (method == null)
-            throw new InvalidOperationException("RunManager.CreateRoom was not found");
-
-        return (AbstractRoom)method.Invoke(
-            RunManager.Instance,
-            new object?[] { roomType, pointType, null })!;
-    }
-
-    private static async Task EnterRoomInternalDirect(AbstractRoom room)
-    {
-        var method = typeof(RunManager).GetMethod(
-            "EnterRoomInternal",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        if (method == null)
-            throw new InvalidOperationException("RunManager.EnterRoomInternal was not found");
-
-        var task = (Task)method.Invoke(
-            RunManager.Instance,
-            new object?[] { room, false })!;
-        await task;
-    }
-
-    private static void NotifyMapLocationChanged()
-    {
-        var method = typeof(RunManager).GetMethod(
-            "AfterMapLocationChanged",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        method?.Invoke(RunManager.Instance, Array.Empty<object>());
     }
 
     private static Player? GetPlayerBySlot(RunState runState, int slot)

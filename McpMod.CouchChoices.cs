@@ -65,21 +65,7 @@ public static partial class McpMod
     {
         _pendingCouchCardChoices.TryRemove(pending.Player.NetId, out _);
         pending.Completion.TrySetResult(indices);
-    }
-
-    private static void DiscardCouchSelectedCards(PendingCouchCardChoice pending, IReadOnlyList<int> indices)
-    {
-        foreach (int index in indices)
-        {
-            if (index < 0 || index >= pending.Cards.Count)
-                continue;
-
-            var card = pending.Cards[index];
-            var discardPile = PileType.Discard.GetPile(card.Owner);
-            card.RemoveFromCurrentPile();
-            discardPile.AddInternal(card);
-            discardPile.InvokeContentsChanged();
-        }
+        GD.Print($"[STS2 MCP] Couch remote choice completed: player={pending.Player.NetId} kind={pending.Kind} selected={indices.Count}");
     }
 
     private static bool HasPendingCouchCardChoice(Player player)
@@ -216,14 +202,10 @@ public static partial class McpMod
                 var message = $"Choosing card: {SafeGetText(() => pending.Cards[index].Title)}";
                 if (pending.IsDiscard)
                 {
-                    DiscardCouchSelectedCards(pending, new[] { index });
-                    CompletePendingChoice(pending, Array.Empty<int>());
                     message = $"Discarding card: {SafeGetText(() => pending.Cards[index].Title)}";
                 }
-                else
-                {
-                    CompletePendingChoice(pending, new[] { index });
-                }
+
+                CompletePendingChoice(pending, new[] { index });
                 return new Dictionary<string, object?>
                 {
                     ["status"] = "ok",
@@ -411,33 +393,17 @@ public static partial class McpMod
 
     private static bool ShouldHandleAsCouchRemoteChoice(Player player)
     {
-        if (RunManager.Instance?.IsInProgress != true)
-            return false;
-        if (!RunManager.Instance.NetService.Type.IsMultiplayer())
-            return false;
-        if (LocalContext.IsMe(player))
+        if (!IsCouchPlayer(player))
             return false;
 
-        var runState = RunManager.Instance.DebugOnlyGetState();
-        if (runState == null || !runState.Players.Contains(player))
-            return false;
-
-        // Couch bootstrap uses deterministic local pseudo-player IDs 1..4.
-        // Avoid intercepting real online multiplayer choices.
-        return runState.Players.Count is >= 2 and <= 4
-            && runState.Players.All(p => p.NetId >= 1 && p.NetId <= 4);
+        var runState = RunManager.Instance?.DebugOnlyGetState();
+        return runState?.Players.Count > 0
+            && !ReferenceEquals(player, runState.Players[0]);
     }
 
     private static bool IsCouchPseudoMultiplayerRun()
     {
-        if (RunManager.Instance?.IsInProgress != true)
-            return false;
-        if (!RunManager.Instance.NetService.Type.IsMultiplayer())
-            return false;
-
-        var runState = RunManager.Instance.DebugOnlyGetState();
-        return runState?.Players.Count is >= 2 and <= 4
-            && runState.Players.All(p => p.NetId >= 1 && p.NetId <= 4);
+        return IsCouchLocalMultiplayerRun();
     }
 
     private static async Task<CardModel?> RunCouchChooseACardPrompt(
