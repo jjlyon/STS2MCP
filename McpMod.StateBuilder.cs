@@ -509,7 +509,7 @@ public static partial class McpMod
                 }
                 else
                 {
-                    result["state_type"] = combatRoom.RoomType.ToString().ToLower();
+                    result["state_type"] = "waiting";
                     result["message"] = "Combat ended. Waiting for rewards...";
                 }
             }

@@ -172,6 +172,9 @@ public static partial class McpMod
 
     private static Dictionary<string, object?> ExecuteCouchRewardAction(CouchActionRequest request)
     {
+        if (!HasVisibleNativeCouchRewardOverlay(request.Player))
+            return Error("No reward screen is open for this couch slot");
+
         return request.Action switch
         {
             "claim_reward" => WithCouchLocalContext(request.Player, () => ExecuteClaimReward(request.Data)),

@@ -18,13 +18,12 @@ public static partial class McpMod
     // real remote STS2 clients would normally hold in their own process.
     private static readonly ConcurrentDictionary<string, MerchantInventory> _couchMerchantInventories = new();
     private static readonly ConcurrentDictionary<string, bool> _couchEventNonProceedChoices = new();
+    private static readonly ConcurrentDictionary<string, bool> _couchEventChoicesInProgress = new();
     private static readonly ConcurrentDictionary<string, bool> _couchShopClosedSlots = new();
 
     private static bool IsCouchLocalMultiplayerRun()
     {
         if (RunManager.Instance?.IsInProgress != true)
-            return false;
-        if (!RunManager.Instance.NetService.Type.IsMultiplayer())
             return false;
 
         var runState = RunManager.Instance.DebugOnlyGetState();
@@ -36,7 +35,7 @@ public static partial class McpMod
     {
         var runState = RunManager.Instance?.DebugOnlyGetState();
         return runState != null
-            && runState.Players.Contains(player)
+            && runState.Players.Any(runPlayer => runPlayer.NetId == player.NetId)
             && IsCouchLocalMultiplayerRun();
     }
 
@@ -83,6 +82,7 @@ public static partial class McpMod
         _pendingCouchRewards.Clear();
         _couchMerchantInventories.Clear();
         _couchEventNonProceedChoices.Clear();
+        _couchEventChoicesInProgress.Clear();
         _couchShopClosedSlots.Clear();
     }
 
@@ -96,6 +96,22 @@ public static partial class McpMod
     private static bool HasCouchNonProceedEventChoice(Player player, EventModel eventModel)
     {
         return _couchEventNonProceedChoices.ContainsKey(CouchEventChoiceKey(player, eventModel));
+    }
+
+    private static bool HasCouchEventChoiceInProgress(Player player, EventModel eventModel)
+    {
+        return _couchEventChoicesInProgress.ContainsKey(CouchEventChoiceKey(player, eventModel));
+    }
+
+    private static void MarkCouchEventChoiceInProgress(Player player, EventModel eventModel)
+    {
+        _couchEventChoicesInProgress[CouchEventChoiceKey(player, eventModel)] = true;
+        GD.Print($"[STS2 MCP] Couch event choice in progress: player={player.NetId} event={eventModel.Id.Entry}");
+    }
+
+    private static void ClearCouchEventChoiceInProgress(Player player, EventModel eventModel)
+    {
+        _couchEventChoicesInProgress.TryRemove(CouchEventChoiceKey(player, eventModel), out _);
     }
 
     private static void MarkCouchNonProceedEventChoice(Player player, EventModel eventModel)

@@ -16,6 +16,7 @@ using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens;
@@ -28,8 +29,11 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Events;
+using MegaCrit.Sts2.Core.Nodes.Rewards;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Runs.History;
 
 namespace STS2_MCP;
 
@@ -176,6 +180,10 @@ public static partial class McpMod
                 result["rewards"] = pendingRewardState;
                 result.Remove("event");
             }
+            else if (TrySuppressForeignCouchOverlay(result, player))
+            {
+                result.Remove("event");
+            }
             else if (RunManager.Instance.IsInProgress
                 && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is EventRoom eventRoom)
             {
@@ -263,7 +271,8 @@ public static partial class McpMod
         state["options"] = options;
         state["chosen_option"] = restSync.GetChosenOptionIndex(player.NetId);
         state["hovered_option"] = restSync.GetHoveredOptionIndex(player.NetId);
-        state["can_proceed"] = NRestSiteRoom.Instance?.ProceedButton?.IsEnabled ?? false;
+        state["waiting_for_all_players"] = playerOptions.Count == 0 && !AreAllCouchRestSitesFinished();
+        state["can_proceed"] = playerOptions.Count == 0 || (NRestSiteRoom.Instance?.ProceedButton?.IsEnabled ?? false);
         return state;
     }
 
@@ -306,10 +315,18 @@ public static partial class McpMod
         if (HasPendingCouchCardChoice(player))
             return false;
 
+        var overlay = NOverlayStack.Instance?.Peek();
+        if (stateType is "rewards")
+            return LocalContext.IsMe(player) || (overlay is NRewardsScreen rewardsScreen && AnyRewardOwnedBy(rewardsScreen, player));
+
+        if (stateType is "card_reward")
+            return LocalContext.IsMe(player)
+                || (TryPeekPendingCouchRewards(player, out var pending) && pending.ActiveReward is CardReward)
+                || (overlay is NCardRewardSelectionScreen cardRewardScreen && AnyCardHolderOwnedBy(cardRewardScreen, player));
+
         if (stateType is not ("card_select" or "bundle_select" or "hand_select"))
             return true;
 
-        var overlay = NOverlayStack.Instance?.Peek();
         return overlay switch
         {
             NChooseACardSelectionScreen chooseScreen => AnyCardHolderOwnedBy(chooseScreen, player),
@@ -321,10 +338,47 @@ public static partial class McpMod
         };
     }
 
+    private static bool TrySuppressForeignCouchOverlay(Dictionary<string, object?> state, Player player)
+    {
+        var stateType = state.TryGetValue("state_type", out var stateTypeObj)
+            ? stateTypeObj as string
+            : null;
+
+        if (!IsOverlayStateType(stateType) || ShouldShowOverlayForCouchPlayer(stateType, player))
+            return false;
+
+        state["state_type"] = "waiting";
+        state["message"] = "Waiting for another local player to finish their prompt.";
+        state.Remove("card_reward");
+        state.Remove("rewards");
+        state.Remove("card_select");
+        state.Remove("bundle_select");
+        state.Remove("hand_select");
+        state.Remove("crystal_sphere");
+        state.Remove("overlay");
+        return true;
+    }
+
     private static bool AnyCardHolderOwnedBy(Godot.Node root, Player player)
     {
         return FindAll<NCardHolder>(root)
             .Any(holder => holder.CardModel != null && ReferenceEquals(holder.CardModel.Owner, player));
+    }
+
+    private static bool AnyRewardOwnedBy(NRewardsScreen rewardsScreen, Player player)
+    {
+        return FindAll<NRewardButton>(rewardsScreen)
+            .Any(button => button.Reward != null && ReferenceEquals(button.Reward.Player, player));
+    }
+
+    private static bool HasVisibleNativeCouchRewardOverlay(Player player)
+    {
+        return NOverlayStack.Instance?.Peek() switch
+        {
+            NRewardsScreen => ShouldShowOverlayForCouchPlayer("rewards", player),
+            NCardRewardSelectionScreen => ShouldShowOverlayForCouchPlayer("card_reward", player),
+            _ => false
+        };
     }
 
     private static Dictionary<string, object?> ExecuteSinglePlayerEndTurnFor(Player player)
@@ -380,6 +434,8 @@ public static partial class McpMod
             return Error("Event option already chosen; use proceed");
         if (!option.IsProceed && HasCouchNonProceedEventChoice(player, eventForPlayer))
             return Error("This event reward has already been chosen for this slot; use proceed");
+        if (!option.IsProceed && HasCouchEventChoiceInProgress(player, eventForPlayer))
+            return Error("This event reward is still resolving for this slot");
 
         if (eventSync.IsShared)
         {
@@ -394,12 +450,11 @@ public static partial class McpMod
         }
 
         if (!option.IsProceed)
-            MarkCouchNonProceedEventChoice(player, eventForPlayer);
+            MarkCouchEventChoiceInProgress(player, eventForPlayer);
 
         try
         {
-            if (!TryInvokeCouchChooseEventOption(player, index, out var error))
-                return Error(error);
+            TaskHelper.RunSafely(ChooseCouchEventOptionWithLocalContext(player, eventForPlayer, option));
         }
         catch
         {
@@ -414,6 +469,100 @@ public static partial class McpMod
         };
     }
 
+    private static async Task ChooseCouchEventOptionWithLocalContext(Player player, EventModel eventForPlayer, EventOption option)
+    {
+        int relicCountBefore = player.Relics.Count;
+        try
+        {
+            if (option.Relic is NeowsBones && ShouldHandleAsCouchRemoteChoice(player))
+            {
+                ObtainCouchRemoteRelicWithoutAfterObtained(option.Relic, player);
+            }
+            else
+            {
+                using (UseCouchLocalContext(player))
+                    await option.Chosen();
+            }
+
+            if (option.Relic is NeowsBones neowsBones
+                && ShouldHandleAsCouchRemoteChoice(player)
+                && player.Relics.Count <= relicCountBefore + 1)
+            {
+                await RunCouchNeowsBonesAfterObtained(neowsBones, player);
+            }
+
+            if (!option.IsProceed)
+                MarkCouchNonProceedEventChoice(player, eventForPlayer);
+            SaveCouchEventOptionToHistory(player, option);
+        }
+        catch (Exception ex) when (option.Relic != null
+            && ShouldHandleAsCouchRemoteChoice(player)
+            && player.Relics.Count > relicCountBefore)
+        {
+            GD.PrintErr($"[STS2 MCP] Couch remote relic option errored after obtain; continuing pickup effects: relic={option.Relic.Id.Entry} error={ex.GetBaseException().Message}");
+            if (option.Relic is NeowsBones neowsBones)
+            {
+                await RunCouchNeowsBonesAfterObtained(neowsBones, player);
+            }
+            else
+            {
+                using (UseCouchLocalContext(player))
+                    await option.Relic.AfterObtained();
+            }
+
+            if (!option.IsProceed)
+                MarkCouchNonProceedEventChoice(player, eventForPlayer);
+            SaveCouchEventOptionToHistory(player, option);
+        }
+        catch
+        {
+            if (!option.IsProceed)
+                _couchEventNonProceedChoices.TryRemove(CouchEventChoiceKey(player, eventForPlayer), out _);
+            throw;
+        }
+        finally
+        {
+            if (!option.IsProceed)
+                ClearCouchEventChoiceInProgress(player, eventForPlayer);
+        }
+    }
+
+    private static void ObtainCouchRemoteRelicWithoutAfterObtained(RelicModel relic, Player player)
+    {
+        player.RunState.CurrentMapPointHistoryEntry?
+            .GetEntry(player.NetId)
+            .RelicChoices
+            .Add(new ModelChoiceHistoryEntry(relic.Id, wasPicked: true));
+        player.AddRelicInternal(relic);
+        if (!relic.IsStackable)
+        {
+            player.RelicGrabBag.Remove(relic);
+            player.RunState.SharedRelicGrabBag.Remove(relic);
+        }
+
+        relic.FloorAddedToDeck = player.RunState.TotalFloor;
+    }
+
+    private static void SaveCouchEventOptionToHistory(Player player, EventOption option)
+    {
+        if (!option.ShouldSaveChoiceToHistory)
+            return;
+
+        var entry = new EventOptionHistoryEntry
+        {
+            Title = option.HistoryName,
+            Variables = new Dictionary<string, object>()
+        };
+
+        if (option.ShouldSaveVariablesToHistory)
+        {
+            foreach (var variable in option.HistoryName.Variables)
+                entry.Variables[variable.Key] = variable.Value;
+        }
+
+        player.RunState.CurrentMapPointHistoryEntry?.GetEntry(player.NetId).EventChoices.Add(entry);
+    }
+
     private static Dictionary<string, object?> BuildCouchEventState(EventRoom eventRoom, Player player)
     {
         EnsureCouchEventReady(eventRoom);
@@ -421,11 +570,13 @@ public static partial class McpMod
         bool isAncient = eventModel is AncientEventModel;
         var options = new List<Dictionary<string, object?>>();
         bool hasChosenNonProceedOption = HasCouchNonProceedEventChoice(player, eventModel);
+        bool hasChoiceInProgress = HasCouchEventChoiceInProgress(player, eventModel);
 
         for (int i = 0; i < eventModel.CurrentOptions.Count; i++)
         {
             var option = eventModel.CurrentOptions[i];
-            hasChosenNonProceedOption |= option.WasChosen && !option.IsProceed;
+            if (!hasChoiceInProgress)
+                hasChosenNonProceedOption |= option.WasChosen && !option.IsProceed;
             var optionData = new Dictionary<string, object?>
             {
                 ["index"] = i,
@@ -446,7 +597,11 @@ public static partial class McpMod
             options.Add(optionData);
         }
 
-        if (isAncient && hasChosenNonProceedOption && !eventModel.IsFinished)
+        if (isAncient && hasChoiceInProgress && !eventModel.IsFinished)
+        {
+            options.Clear();
+        }
+        else if (isAncient && hasChosenNonProceedOption && !eventModel.IsFinished)
         {
             options.Clear();
             options.Add(BuildSyntheticProceedEventOption());
@@ -454,9 +609,9 @@ public static partial class McpMod
 
         bool canProceed = (options.Count == 0 && eventModel.IsFinished)
             || (isAncient && hasChosenNonProceedOption);
-        bool inDialogue = options.Count == 0 && !eventModel.IsFinished && !canProceed;
+        bool inDialogue = options.Count == 0 && !eventModel.IsFinished && !canProceed && !hasChoiceInProgress;
         var uiRoom = NEventRoom.Instance;
-        if (isAncient && uiRoom != null)
+        if (isAncient && !hasChoiceInProgress && uiRoom != null)
         {
             var ancientLayout = FindFirst<NAncientEventLayout>(uiRoom);
             if (ancientLayout != null)
@@ -471,6 +626,7 @@ public static partial class McpMod
             ["event_id"] = eventModel.Id.Entry,
             ["event_name"] = SafeGetText(() => eventModel.Title),
             ["is_ancient"] = isAncient,
+            ["is_resolving"] = hasChoiceInProgress,
             ["in_dialogue"] = inDialogue,
             ["can_proceed"] = canProceed,
             ["waiting_for_all_players"] = canProceed && !AreAllCouchEventsFinished(),
@@ -543,6 +699,29 @@ public static partial class McpMod
             }
         }
 
+        if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is RestSiteRoom)
+        {
+            var restSync = RunManager.Instance.RestSiteSynchronizer;
+            if (restSync.GetOptionsForPlayer(player).Count > 0)
+                return Error("Choose a rest site option before proceeding");
+
+            if (!AreAllCouchRestSitesFinished())
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["status"] = "ok",
+                    ["message"] = "Waiting for the other local players to finish the rest site"
+                };
+            }
+
+            ReturnCouchRestSiteToMap();
+            return new Dictionary<string, object?>
+            {
+                ["status"] = "ok",
+                ["message"] = "Returning to map"
+            };
+        }
+
         if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is MerchantRoom)
         {
             MarkCouchShopClosed(player);
@@ -557,6 +736,37 @@ public static partial class McpMod
         }
 
         return ExecuteProceed();
+    }
+
+    private static bool AreAllCouchRestSitesFinished()
+    {
+        var runState = RunManager.Instance.DebugOnlyGetState();
+        if (runState == null)
+            return false;
+
+        var restSync = RunManager.Instance.RestSiteSynchronizer;
+        foreach (var runPlayer in runState.Players)
+        {
+            if (restSync.GetOptionsForPlayer(runPlayer).Count > 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static void ReturnCouchRestSiteToMap()
+    {
+        var restRoom = NRestSiteRoom.Instance;
+        if (restRoom?.ProceedButton is { } proceedButton)
+        {
+            if (!proceedButton.IsEnabled)
+                proceedButton.Enable();
+            proceedButton.ForceClick();
+            return;
+        }
+
+        NMapScreen.Instance?.SetTravelEnabled(enabled: true);
+        NMapScreen.Instance?.Open();
     }
 
     private static bool AreAllCouchShopsClosed()
@@ -576,6 +786,9 @@ public static partial class McpMod
 
     private static bool IsCouchEventCompleteForProceed(EventModel eventModel)
     {
+        if (eventModel.Owner != null && HasCouchEventChoiceInProgress(eventModel.Owner, eventModel))
+            return false;
+
         if (eventModel.CurrentOptions.Count == 0 && eventModel.IsFinished)
             return true;
 

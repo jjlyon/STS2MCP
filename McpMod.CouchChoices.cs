@@ -68,6 +68,12 @@ public static partial class McpMod
         GD.Print($"[STS2 MCP] Couch remote choice completed: player={pending.Player.NetId} kind={pending.Kind} selected={indices.Count}");
     }
 
+    private static async Task SignalCouchPlayerChoiceEnded(PlayerChoiceContext context, Player player)
+    {
+        using (UseCouchLocalContext(player))
+            await context.SignalPlayerChoiceEnded();
+    }
+
     private static bool HasPendingCouchCardChoice(Player player)
     {
         return _pendingCouchCardChoices.ContainsKey(player.NetId);
@@ -439,7 +445,7 @@ public static partial class McpMod
         {
             var indices = await pending.Completion.Task;
             int index = indices.FirstOrDefault(-1);
-            await context.SignalPlayerChoiceEnded();
+            await SignalCouchPlayerChoiceEnded(context, player);
 
             if (index < 0 || index >= pending.Cards.Count)
                 return null;
@@ -485,7 +491,7 @@ public static partial class McpMod
         {
             var indices = await pending.Completion.Task;
             var indexList = indices.ToList();
-            await context.SignalPlayerChoiceEnded();
+            await SignalCouchPlayerChoiceEnded(context, player);
             return indexList
                 .Where(index => index >= 0 && index < pending.Cards.Count)
                 .Select(index => pending.Cards[index])
@@ -584,10 +590,11 @@ public static partial class McpMod
                 .Where(index => index >= 0 && index < pending.Cards.Count)
                 .Select(index => pending.Cards[index])
                 .ToArray();
-            await context.SignalPlayerChoiceEnded();
+            await SignalCouchPlayerChoiceEnded(context, player);
             if (pending.IsDiscard)
             {
-                await CardCmd.Discard(context, result);
+                using (UseCouchLocalContext(player))
+                    await CardCmd.Discard(context, result);
                 return Array.Empty<CardModel>();
             }
             return result;
@@ -784,6 +791,24 @@ public static partial class McpMod
                 return true;
 
             var cards = PileType.Deck.GetPile(player).Cards.Where(c => c.Type != CardType.Quest && c.IsTransformable).ToList();
+            __result = RunCouchDeckCardPrompt(cards, player, prefs);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(CardSelectCmd), nameof(CardSelectCmd.FromDeckForRemoval))]
+    private static class CouchDeckRemovalPatch
+    {
+        private static bool Prefix(Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, ref Task<IEnumerable<CardModel>> __result)
+        {
+            if (!ShouldHandleAsCouchRemoteChoice(player))
+                return true;
+
+            var deck = PileType.Deck.GetPile(player).Cards.ToList();
+            var cards = deck
+                .Where(c => c.IsRemovable && (filter == null || filter(c)))
+                .OrderBy(c => c.Type != CardType.Curse ? deck.IndexOf(c) : -999999999)
+                .ToList();
             __result = RunCouchDeckCardPrompt(cards, player, prefs);
             return false;
         }
